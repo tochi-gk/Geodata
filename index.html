@@ -280,9 +280,11 @@
   function escapeHtml(s) {
     return String(s).replace(/[&'`"<>]/g, c => ({ '&':'&amp;', "'":'&#x27;', '`':'&#x60;', '"':'&quot;', '<':'&lt;', '>':'&gt;' }[c]));
   }
-  // 検索語から街フォトのURLを作る（末尾の「駅」は外す）
+  // 駅キーから表示名を作る（JRの "JR:" 接頭辞と "-0.5km" を外す）
+  function cleanStation(s) { return String(s).replace(/^JR:/, '').replace(/-0\.5km$/, ''); }
+  // 検索語から街フォトのURLを作る（末尾の「駅」と括弧書きは外す）
   function photoUrl(query) {
-    const q = String(query).replace(/駅$/, '').trim();
+    const q = String(query).replace(/[(（].*[)）]$/, '').replace(/駅$/, '').trim();
     return `${PHOTO_SITE_URL}?q=${encodeURIComponent(q)}`;
   }
   // 名前そのものを街フォトへのリンクにする（結果表で使用）
@@ -326,6 +328,7 @@
     URL_SUBWAY_DATA: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQWIvVKpVGibqTl0uL0cv4IfZVEPxEiiSbakzEVLGGcO2kjvp3Uyc_K5f_h6K-VzeVfkQFSb1z9jdJM/pub?gid=0&single=true&output=csv',
     URL_SUBWAY_RANKING: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQWIvVKpVGibqTl0uL0cv4IfZVEPxEiiSbakzEVLGGcO2kjvp3Uyc_K5f_h6K-VzeVfkQFSb1z9jdJM/pub?gid=1551612660&single=true&output=csv',
     URL_ADMIN: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vT0aD_hVGXuEgScPe4fdO0SinUYsPwog2CLiefIdZosotReUGLWpiKx8Dw3upfTD-sherpYef-GV9Sy/pub?gid=335081747&single=true&output=csv',
+    URL_JR: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR_4rV4_J9ChL9tyUHo2W5PyAHruKy9O4aVP50yzvmowGQ6dZ4TGaKg-_Xd0GneknikvOsz95sTWTJb/pub?gid=1630340343&single=true&output=csv',
 
     dataSubway: { rows: [], headers: [] },
     rankingSubway: { rows: [], headers: [] },
@@ -333,13 +336,14 @@
 
     async init() {
       try {
-        const [resSubData, resSubRank, resAdmin] = await Promise.all([
+        const [resSubData, resSubRank, resAdmin, resJR] = await Promise.all([
           fetch(this.URL_SUBWAY_DATA),
           fetch(this.URL_SUBWAY_RANKING),
-          fetch(this.URL_ADMIN)
+          fetch(this.URL_ADMIN),
+          fetch(this.URL_JR)
         ]);
-        if (!resSubData.ok || !resSubRank.ok || !resAdmin.ok) throw new Error(`HTTP Error during fetch`);
-        this.dataSubway = this.parseCSV(await resSubData.text());
+        if (!resSubData.ok || !resSubRank.ok || !resAdmin.ok || !resJR.ok) throw new Error(`HTTP Error during fetch`);
+        this.dataSubway = this.mergeJR(this.parseCSV(await resSubData.text()), this.parseCSV(await resJR.text()));
         this.rankingSubway = this.parseCSV(await resSubRank.text());
         this.dataAdmin = this.parseCSV(await resAdmin.text());
 
@@ -349,6 +353,45 @@
       } catch (e) {
         document.getElementById('view-area').innerHTML = `<div style="color:red;text-align:center;padding:20px;">読み込みに失敗しました。<br>${escapeHtml(e.message)}</div>`;
       }
+    },
+
+    // JRシートを地下鉄データと同じ形 [駅, 事業者, 路線, データ...] にして合流させる
+    mergeJR(sub, jr) {
+      const num = v => { const n = parseInt(v, 10); return isNaN(n) ? null : n; };
+      const cmpN = (a, b) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : a - b;
+      const items = [];
+      jr.rows.forEach((r, idx) => {
+        if (!r[0]) return;
+        (r[1] || 'その他').split('、').forEach(l => {
+          items.push({ line: l.trim() || 'その他', r, idx, code: num(r[2]), no: num(r[3]) });
+        });
+      });
+      // 路線コード: その路線で最も多い値を採用
+      const lines = {};
+      items.forEach(it => {
+        const L = lines[it.line] || (lines[it.line] = { first: it.idx, cnt: {} });
+        if (it.code !== null) L.cnt[it.code] = (L.cnt[it.code] || 0) + 1;
+      });
+      for (const k in lines) {
+        const e = Object.entries(lines[k].cnt).sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
+        lines[k].code = e ? Number(e[0]) : null;
+      }
+      // 路線: コード順（未入力はシート順）／駅: ナンバリング順（未入力はシート順）
+      items.sort((x, y) => {
+        if (x.line !== y.line) {
+          const A = lines[x.line], B = lines[y.line];
+          return cmpN(A.code, B.code) || A.first - B.first || (x.line < y.line ? -1 : 1);
+        }
+        return cmpN(x.no, y.no) || x.idx - y.idx;
+      });
+      const seen = new Set(), rows = [];
+      items.forEach(it => {
+        const k = it.line + '\t' + it.r[0];
+        if (seen.has(k)) return;          // 同じ路線内の重複駅は1件に
+        seen.add(k);
+        rows.push(['JR:' + it.r[0], 'JR', it.line, ...it.r.slice(5)]);
+      });
+      return { headers: sub.headers, rows: sub.rows.concat(rows) };
     },
 
     parseCSV(text) {
@@ -435,7 +478,7 @@
     focusInfo() {
       if (!this.focus) return null;
       if (this.focus.mode === '商圏') {
-        const n = this.focus.key.replace(/-0\.5km$/, '');
+        const n = cleanStation(this.focus.key);
         return { label: n, query: n };
       }
       const row = this.rawAdmin.rows[parseInt(this.focus.key, 10)];
@@ -546,7 +589,7 @@
 
         if (!this.treeSubway[city]) this.treeSubway[city] = {};
         if (!this.treeSubway[city][line]) this.treeSubway[city][line] = [];
-        this.treeSubway[city][line].push({ rawName: station, cleanName: station.replace(/-0\.5km$/, ''), rowData: row });
+        this.treeSubway[city][line].push({ rawName: station, cleanName: cleanStation(station), rowData: row });
       });
       this.citiesSubway = Object.keys(this.treeSubway).sort((a, b) => {
         let iA = CITY_ORDER.indexOf(a), iB = CITY_ORDER.indexOf(b);
@@ -758,7 +801,7 @@
         headers = this.rawSubway.headers; startCol = 3;
         selectedValues.forEach(val => {
           const rowData = this.rawSubway.rows.find(r => r[0] === val);
-          if (rowData) selectedData.push({ key: val, cleanName: val.replace(/-0\.5km$/, ''), rowData });
+          if (rowData) selectedData.push({ key: val, cleanName: cleanStation(val), rowData });
         });
       } else {
         headers = this.rawAdmin.headers; startCol = 2;
@@ -774,7 +817,7 @@
 
       let html = '<table><thead><tr><th class="header-item">項目</th>';
       selectedData.forEach(item => {
-        html += `<th class="header-target${isF(item) ? ' focus-col' : ''}">${photoLink(item.cleanName)}</th>`;
+        html += `<th class="header-target${isF(item) ? ' focus-col' : ''}">${photoLink(item.cleanName + (String(item.key).startsWith('JR:') ? '(JR)' : ''), item.cleanName)}</th>`;
       });
       html += '</tr></thead><tbody>';
       for (let i = startCol; i < headers.length; i++) {
