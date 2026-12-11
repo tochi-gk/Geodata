@@ -321,7 +321,7 @@
     "地価上昇率": 5201.49
   };
 
-    // ==========================================
+     // ==========================================
   // 1. システム中核 (AppCore)
   // ==========================================
   const AppCore = {
@@ -360,6 +360,11 @@
       const s = String(h || '').normalize('NFKC').replace(/\s+/g, '');
       if (!s) return null;
       const has = (...w) => w.every(x => s.includes(x));
+      // 滞在人口は「人口」より先に判定する
+      if (s.includes('平日昼')) return 'stay_wd_day';
+      if (s.includes('平日夜')) return 'stay_wd_night';
+      if (s.includes('休日昼')) return 'stay_hd_day';
+      if (s.includes('休日夜')) return 'stay_hd_night';
       if (has('事業所数') && has('全産業')) return 'jig_all';
       if (has('従業者数') && has('全産業')) return 'emp_all';
       if (has('事業所数') && has('宿泊')) return 'jig_food';
@@ -381,39 +386,58 @@
       if (s.includes('公務')) return 'emp_public';
       if (s.includes('サービス業')) return 'emp_service';
       if (s.includes('人口')) return 'pop';
-      if (s.includes('平日昼')) return 'stay_wd_day';
-      if (s.includes('平日夜')) return 'stay_wd_night';
-      if (s.includes('休日昼')) return 'stay_hd_day';
-      if (s.includes('休日夜')) return 'stay_hd_night';
       if (s.includes('買回り') && s.includes('事業所')) return 'kai_jig';
       if (s.includes('買回り') && s.includes('販売額')) return 'kai_sales';
       if (s.includes('買回り') && s.includes('売場')) return 'kai_area';
       if (s.includes('有店舗')) return 'store_sales';
       if (s.includes('売場面積')) return 'retail_area';
       if (s.includes('小売業') && s.includes('販売額')) return 'retail_sales';
+      if (s.includes('地価') && s.includes('上昇')) return 'land_rate';
+      if (s.includes('地価')) return 'land_price';
       return null;
     },
 
     // JRシートを地下鉄データと同じ列構成 [駅, 事業者, 路線, データ...] にして合流させる
-    // 列の位置ではなく項目名(canonキー)で対応づけるので、地下鉄側の列順が変わってもずれない
+    // 項目名(canonキー)で対応づけ、地下鉄に無いJR項目は列として追加する
     mergeJR(sub, jr) {
       const num = v => { const n = parseInt(v, 10); return isNaN(n) ? null : n; };
       const cmpN = (a, b) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : a - b;
+      const keyOf = h => this.canon(h) || ('raw:' + String(h || '').normalize('NFKC').replace(/\s+/g, ''));
 
-      // JR側: キー → 列番号（先頭4列は駅/路線/コード/ナンバリングなので5列目以降が対象）
-      const jrIdx = {};
+      // 統合した列一覧: { key, label, subIdx, jrIdx }
+      const cols = [], byKey = {};
+      sub.headers.forEach((h, i) => {
+        if (i < 3 || !h) return;
+        const k = keyOf(h);
+        const c = { key: k, label: h, subIdx: i, jrIdx: -1 };
+        if (!(k in byKey)) byKey[k] = c;
+        cols.push(c);
+      });
+      let prev = null;
       jr.headers.forEach((h, i) => {
-        if (i < 4) return;
-        const k = this.canon(h);
-        if (k && !(k in jrIdx)) jrIdx[k] = i;
-      });
-      // 地下鉄の各データ列(4列目以降)に対応するJR列を決める（-1 = JRに該当なし）
-      const colMap = sub.headers.map((h, i) => {
-        if (i < 3) return null;
-        const k = this.canon(h);
-        return (k && k in jrIdx) ? jrIdx[k] : -1;
+        if (i < 4 || !h) return;                       // 先頭4列は駅/路線/コード/ナンバリング
+        const k = keyOf(h);
+        let c = byKey[k];
+        if (c) {
+          if (c.jrIdx < 0) c.jrIdx = i;
+        } else {
+          // 地下鉄に無い項目: JRシートで直前にある項目の次に挿入
+          c = { key: k, label: String(h).replace(/\s+/g, ' ').trim(), subIdx: -1, jrIdx: i };
+          byKey[k] = c;
+          const pos = prev ? cols.indexOf(prev) + 1 : cols.length;
+          cols.splice(pos, 0, c);
+        }
+        prev = c;
       });
 
+      const headers = sub.headers.slice(0, 3).concat(cols.map(c => c.label));
+
+      // 地下鉄の行
+      const subRows = sub.rows.map(r =>
+        [r[0], r[1], r[2]].concat(cols.map(c => c.subIdx >= 0 ? (r[c.subIdx] || '') : ''))
+      );
+
+      // JRの行（路線ごとに展開）
       const items = [];
       jr.rows.forEach((r, idx) => {
         if (!r[0]) return;
@@ -439,19 +463,17 @@
         }
         return cmpN(x.no, y.no) || x.idx - y.idx;
       });
-      const seen = new Set(), rows = [];
+      const seen = new Set(), jrRows = [];
       items.forEach(it => {
         const k = it.line + '\t' + it.r[0];
         if (seen.has(k)) return;          // 同じ路線内の重複駅は1件に
         seen.add(k);
-        const row = ['JR:' + it.r[0], 'JR', it.line];
-        for (let i = 3; i < sub.headers.length; i++) {
-          const j = colMap[i];
-          row.push(j >= 0 ? (it.r[j] || '') : '');
-        }
-        rows.push(row);
+        jrRows.push(['JR:' + it.r[0], 'JR', it.line].concat(
+          cols.map(c => c.jrIdx >= 0 ? (it.r[c.jrIdx] || '') : '')
+        ));
       });
-      return { headers: sub.headers, rows: sub.rows.concat(rows) };
+
+      return { headers, rows: subRows.concat(jrRows) };
     },
 
     parseCSV(text) {
@@ -506,7 +528,6 @@
       }
     }
   };
-
   // ==========================================
   // 2. データ検索ビュー (DataView)
   // ==========================================
