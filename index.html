@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>データ比較・分析システム</title>
+  <title>データ比較・分析システム</titmergeJRle>
   <style>
     /* ========== ベーススタイル ========== */
     * { box-sizing: border-box; }
@@ -321,7 +321,7 @@
     "地価上昇率": 5201.49
   };
 
-  // ==========================================
+    // ==========================================
   // 1. システム中核 (AppCore)
   // ==========================================
   const AppCore = {
@@ -355,10 +355,65 @@
       }
     },
 
-    // JRシートを地下鉄データと同じ形 [駅, 事業者, 路線, データ...] にして合流させる
+    // 項目名のゆらぎを吸収して共通キーにする（地下鉄・JRどちらの見出しも同じキーになる）
+    canon(h) {
+      const s = String(h || '').normalize('NFKC').replace(/\s+/g, '');
+      if (!s) return null;
+      const has = (...w) => w.every(x => s.includes(x));
+      if (has('事業所数') && has('全産業')) return 'jig_all';
+      if (has('従業者数') && has('全産業')) return 'emp_all';
+      if (has('事業所数') && has('宿泊')) return 'jig_food';
+      if (has('従業者数') && has('宿泊')) return 'emp_food';
+      if (s.includes('宿泊') && s.includes('飲食')) return 'emp_food';
+      if (s.includes('卸売') || s.includes('商業従業者')) return 'emp_commerce';
+      if (s.includes('情報通信')) return 'emp_ict';
+      if (s.includes('金融')) return 'emp_finance';
+      if (s.includes('運輸')) return 'emp_transport';
+      if (s.includes('不動産')) return 'emp_realestate';
+      if (s.includes('教育')) return 'emp_edu';
+      if (s.includes('学術')) return 'emp_academic';
+      if (s.includes('医療')) return 'emp_medical';
+      if (s.includes('電気') || s.includes('インフラ')) return 'emp_infra';
+      if (s.includes('製造')) return 'emp_mfg';
+      if (s.includes('建設')) return 'emp_construction';
+      if (s.includes('生活関連') || s.includes('娯楽')) return 'emp_leisure';
+      if (s.includes('複合サービス')) return 'emp_composite';
+      if (s.includes('公務')) return 'emp_public';
+      if (s.includes('サービス業')) return 'emp_service';
+      if (s.includes('人口')) return 'pop';
+      if (s.includes('平日昼')) return 'stay_wd_day';
+      if (s.includes('平日夜')) return 'stay_wd_night';
+      if (s.includes('休日昼')) return 'stay_hd_day';
+      if (s.includes('休日夜')) return 'stay_hd_night';
+      if (s.includes('買回り') && s.includes('事業所')) return 'kai_jig';
+      if (s.includes('買回り') && s.includes('販売額')) return 'kai_sales';
+      if (s.includes('買回り') && s.includes('売場')) return 'kai_area';
+      if (s.includes('有店舗')) return 'store_sales';
+      if (s.includes('売場面積')) return 'retail_area';
+      if (s.includes('小売業') && s.includes('販売額')) return 'retail_sales';
+      return null;
+    },
+
+    // JRシートを地下鉄データと同じ列構成 [駅, 事業者, 路線, データ...] にして合流させる
+    // 列の位置ではなく項目名(canonキー)で対応づけるので、地下鉄側の列順が変わってもずれない
     mergeJR(sub, jr) {
       const num = v => { const n = parseInt(v, 10); return isNaN(n) ? null : n; };
       const cmpN = (a, b) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : a - b;
+
+      // JR側: キー → 列番号（先頭4列は駅/路線/コード/ナンバリングなので5列目以降が対象）
+      const jrIdx = {};
+      jr.headers.forEach((h, i) => {
+        if (i < 4) return;
+        const k = this.canon(h);
+        if (k && !(k in jrIdx)) jrIdx[k] = i;
+      });
+      // 地下鉄の各データ列(4列目以降)に対応するJR列を決める（-1 = JRに該当なし）
+      const colMap = sub.headers.map((h, i) => {
+        if (i < 3) return null;
+        const k = this.canon(h);
+        return (k && k in jrIdx) ? jrIdx[k] : -1;
+      });
+
       const items = [];
       jr.rows.forEach((r, idx) => {
         if (!r[0]) return;
@@ -389,7 +444,12 @@
         const k = it.line + '\t' + it.r[0];
         if (seen.has(k)) return;          // 同じ路線内の重複駅は1件に
         seen.add(k);
-        rows.push(['JR:' + it.r[0], 'JR', it.line, ...it.r.slice(5)]);
+        const row = ['JR:' + it.r[0], 'JR', it.line];
+        for (let i = 3; i < sub.headers.length; i++) {
+          const j = colMap[i];
+          row.push(j >= 0 ? (it.r[j] || '') : '');
+        }
+        rows.push(row);
       });
       return { headers: sub.headers, rows: sub.rows.concat(rows) };
     },
